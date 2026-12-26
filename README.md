@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/EMU68AGA_H6_README_Banner.svg" alt="EMU68AGA Baremetal H6 splash banner" width="100%">
+  <img src="assets/EMU68AGA_H6_README_Banner.webp" alt="EMU68AGA Baremetal H6 splash banner" width="100%">
 </p>
 
 # EMU68AGA H6 Bare Metal / StormAGA
