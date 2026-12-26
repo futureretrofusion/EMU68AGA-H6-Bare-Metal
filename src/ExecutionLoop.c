@@ -471,13 +471,47 @@ extern int h6_ipl(void);
 static inline int GetIPLLevel() { return h6_ipl(); }
 #endif
 
+uint32_t jit_default[3];
+extern void h6_pace_switch(void);
+extern volatile uint32_t h6_slow_ticks;
+extern void h6_slow_set(uint32_t hz);
 void ProcessIRQ(struct M68KState *ctx)
 {
+    if (unlikely(ctx->INTF.SLOW))
+    {
+        uint64_t t, e;
+        ctx->INTF.SLOW = 0;
+        __asm__ volatile("isb; mrs %0, cntpct_el0":"=r"(e));
+        /* R75: with the wrapper's settings the bus sets the pace already. Idling a share of that time as well
+         * made SC + NOTURBO games (Shadow of the Beast) about three times slower than on a Pi 3. */
+        { extern volatile int h6_paced; if (!h6_paced) e += h6_slow_ticks; }
+        do { __asm__ volatile("isb; mrs %0, cntpct_el0":"=r"(t)); } while (t < e);
+        h6_pace_switch();
+        if (ctx->INT64 == 0) return;
+    }
     h6_last_pc=PC;
     uint32_t SR, SRcopy;
     int level = 0;
     uint32_t vector;
     uint32_t vbr;
+    if (unlikely(ctx->INTF.RESET))
+    {
+        /* Reboot key: reset the machine as the 68k RESET instruction does, then start from the vectors
+         * at 0, where the ROM is mapped again. Kickstart switches the caches itself. */
+        extern void h6_reset_asm(void);
+        ctx->INTF.RESET = 0;
+        h6_slow_set(0);
+        /* a game left this way never gets to undo its EmuControl settings */
+        ctx->JIT_CONTROL = jit_default[0];
+        ctx->JIT_CONTROL2 = jit_default[1];
+        ctx->JIT_SOFTFLUSH_THRESH = jit_default[2];
+        h6_reset_asm();
+        ctx->VBR = 0;
+        setSR(SR_S | SR_IPL);
+        __asm__ volatile("ldr %w0, [%1]":"=r"(A7):"r"(0ULL));
+        __asm__ volatile("ldr %w0, [%1]":"=r"(PC):"r"(4ULL));
+        return;
+    }
 
     /* Find out requested IPL level based on ARM state and real IPL line */
     if (ctx->INTF.ARM_err)
@@ -602,7 +636,7 @@ void InterpreterLoop()
     */
     do
     {
-#ifndef PISTORM_ANY_MODEL
+#if !defined(PISTORM_ANY_MODEL) && !defined(EMU68_H6)
         if (unlikely(PC == 0)) {
             return;
         }
@@ -653,7 +687,7 @@ void TraceInterpreterLoop()
     */
     do
     {
-#ifndef PISTORM_ANY_MODEL
+#if !defined(PISTORM_ANY_MODEL) && !defined(EMU68_H6)
         if (unlikely(PC == 0)) {
             return;
         }
@@ -710,7 +744,7 @@ void JITLoop()
 
     while(1)
     {
-#ifndef PISTORM_ANY_MODEL
+#if !defined(PISTORM_ANY_MODEL) && !defined(EMU68_H6)
         if (unlikely(PC == 0)) {
             return;
         }
@@ -769,7 +803,7 @@ void JITLoopWithCRC32()
 
     while(1)
     {
-#ifndef PISTORM_ANY_MODEL
+#if !defined(PISTORM_ANY_MODEL) && !defined(EMU68_H6)
         if (unlikely(PC == 0)) {
             return;
         }
@@ -822,13 +856,16 @@ void MainLoop()
     struct M68KState *ctx = getCTX();
 
     LRU_InvalidateAll();
+    jit_default[0] = ctx->JIT_CONTROL;
+    jit_default[1] = ctx->JIT_CONTROL2;
+    jit_default[2] = ctx->JIT_SOFTFLUSH_THRESH;
 
     M68K_LoadContext(ctx);
 
     /* The JIT loop is running forever */
     while(1)
     {
-#ifndef PISTORM_ANY_MODEL
+#if !defined(PISTORM_ANY_MODEL) && !defined(EMU68_H6)
         if (unlikely(PC == 0)) {
             M68K_SaveContext(ctx);
             h6_record_exit();

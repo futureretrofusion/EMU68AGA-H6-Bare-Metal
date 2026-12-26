@@ -39,6 +39,13 @@ union CacheLine
 #define GET_SET(x)  (((x) >> 4) & (CACHE_SET_COUNT - 1))
 #define GET_TAG(x)  ((x) & ~(CACHE_SET_COUNT * 16 - 1))
 
+/* R74: on a PiStorm every 68k write also clears its line of this emulated instruction cache. Here chip RAM is
+ * ordinary memory and writes never pass through Emu68, so the lines went stale: self-modified or freshly loaded
+ * code was not seen, and WHDLoad-Wrapper's WNC check compared the old line with itself. Code in chip RAM is
+ * therefore always read from chip RAM: exact, and without a trap when chip RAM is paced. */
+#define H6_CHIP_END 0x00200000u
+extern const uint8_t *h6_code_ptr(uint32_t);
+
 struct Cache
 {
     union CacheLine     c_Lines[CACHE_SET_COUNT][CACHE_WAY_COUNT];
@@ -217,6 +224,9 @@ void cache_flush_line(enum CacheType type, uint32_t address)
 
 uint128_t cache_read_128(enum CacheType type, uint32_t address)
 {
+    if (type == ICACHE && address < H6_CHIP_END - 16u)
+        return *(const volatile uint128_t *)h6_code_ptr(address);
+
     struct Cache *cache = (type == ICACHE) ? IC : DC;
     const uint32_t tag = GET_TAG(address);
     const uint32_t set = GET_SET(address);
@@ -294,6 +304,9 @@ uint128_t cache_read_128(enum CacheType type, uint32_t address)
 
 uint64_t cache_read_64(enum CacheType type, uint32_t address)
 {
+    if (type == ICACHE && address < H6_CHIP_END - 16u)
+        return *(const volatile uint64_t *)h6_code_ptr(address);
+
     struct Cache *cache = (type == ICACHE) ? IC : DC;
     const uint32_t tag = GET_TAG(address);
     const uint32_t set = GET_SET(address);
@@ -409,6 +422,9 @@ uint64_t cache_read_64(enum CacheType type, uint32_t address)
 
 uint32_t cache_read_32(enum CacheType type, uint32_t address)
 {
+    if (type == ICACHE && address < H6_CHIP_END - 16u)
+        return *(const volatile uint32_t *)h6_code_ptr(address);
+
     struct Cache *cache = (type == ICACHE) ? IC : DC;
     const uint32_t tag = GET_TAG(address);
     const uint32_t set = GET_SET(address);
@@ -501,6 +517,9 @@ uint32_t cache_read_32(enum CacheType type, uint32_t address)
 
 uint16_t cache_read_16(enum CacheType type, uint32_t address)
 {
+    if (type == ICACHE && address < H6_CHIP_END - 16u)
+        return *(const volatile uint16_t *)h6_code_ptr(address);
+
     struct Cache *cache = (type == ICACHE) ? IC : DC;
     const uint32_t tag = GET_TAG(address);
     const uint32_t set = GET_SET(address);
@@ -577,6 +596,9 @@ uint16_t cache_read_16(enum CacheType type, uint32_t address)
 
 uint8_t cache_read_8(enum CacheType type, uint32_t address)
 {
+    if (type == ICACHE && address < H6_CHIP_END - 16u)
+        return *(const volatile uint8_t *)h6_code_ptr(address);
+
     struct Cache *cache = (type == ICACHE) ? IC : DC;
     const uint32_t tag = GET_TAG(address);
     const uint32_t set = GET_SET(address);

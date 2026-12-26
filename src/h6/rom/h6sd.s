@@ -205,3 +205,4 @@ beginio:movem.l	%d2/%a2-%a3/%a5-%a6,-(%sp)
 	rts
 	.balign	4
 romend:
+	.include "h6rtg.s"

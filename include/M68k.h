@@ -103,6 +103,7 @@ struct M68KState
             uint8_t IPL;
             uint8_t RESET;
             uint8_t PPC;
+            uint8_t SLOW;           /* H6: time to hold the 68k back, once a scanline */
         } INTF;
         uint64_t INT64;
     } __attribute__((aligned(8)));

@@ -16,6 +16,8 @@ extern struct M68KState *__m68k_state;
 
 #define H6_CHIP_BYTES 0x00200000u
 #include "stormaga_cia.h"
+#include "h6_rtg.h"
+#include "h6_dt.h"
 static frf_stormaga_cia_t storm_cia;
 static frf_stormaga_pi5_bus_t h6_aga_bus;
 
@@ -211,15 +213,17 @@ static void frame_end(frf_stormaga_pi5_bus_t *b)      /* chipset core, inside th
         __atomic_store_n(&vid_req,vid_req+1u,__ATOMIC_RELEASE);
     }
     /* behind real time: the core leaves out the pixels of a few frames, never the timing */
-    aga_set_frame_skip(b->chipset.core,now46()>h6_next_tick+interval*60u);
+    aga_set_frame_skip(b->chipset.core,h6_rtg_active()||now46()>h6_next_tick+interval*60u);
 }
+static volatile int rebooting;
 static void video_service(void)                       /* video core */
 {
+    const int rtg=h6_rtg_service(now46(),interval*15625u);
     if(__atomic_load_n(&vid_req,__ATOMIC_ACQUIRE)==vid_done)return;
     static uint64_t t0,ts; static uint32_t fs;
     const uint64_t t=now46(); const uint32_t f=h6_aga_bus.chipset.frames;
     if(!t0){ t0=ts=t; fs=f; }
-    if(f>75)h6_screen_update(vid_px,vid_woven);
+    if(f>75 && !rtg)h6_screen_update(vid_px,vid_woven);
     __atomic_store_n(&vid_done,vid_done+1u,__ATOMIC_RELEASE);
     if(t-ts>=interval*15625u){
         h6_screen_status((uint32_t)(((uint64_t)(f-fs)*interval*156250u)/(t-ts)),
@@ -229,9 +233,26 @@ static void video_service(void)                       /* video core */
     }
     REG46(4)=__builtin_bswap32(f);
     /* once a picture has been displayed the watchdog is reloaded for as long as
-     * frames run; only a blank machine is reset after 120 s. */
-    if(h6_pic_seen || t-t0<interval*15625u*120u)
+     * frames run; only a blank machine is reset after 120 s. An RTG screen is a picture
+     * too: it never fetches native bitplanes, so h6_pic_seen must be set for it here. */
+    if(rtg)h6_pic_seen=1;
+    if(!rebooting && (h6_pic_seen || t-t0<interval*15625u*120u))
         *(volatile uint32_t*)0x07020410UL=__builtin_bswap32(0x14afu);
+}
+/* CPU0 takes the request at its next interrupt check, between two blocks of 68k code */
+void h6_amiga_reboot(void){ struct M68KState *c=__m68k_state; if(c){ c->INTF.RESET=1; __asm__ volatile("dsb ish; sev"); } }
+/* Whole-chip reset. The firmware does it with the watchdog the video core keeps reloading, so that
+ * has to stop first. No crash marker: U-Boot must not take this for one. */
+void h6_arm_reboot(void)
+{
+    extern int64_t h6_psci(uint64_t,uint64_t,uint64_t,uint64_t);
+    rebooting=1; REG46(3)=0; __asm__ volatile("dsb sy");
+    for(const uint64_t e=now46()+interval*3125u;now46()<e;){}       /* 0.2 s: a frame being drawn ends */
+    h6_psci(0x84000009u,0,0,0);
+    *(volatile uint32_t*)0x07020414UL=__builtin_bswap32(1u);        /* firmware came back: do it here */
+    *(volatile uint32_t*)0x07020418UL=__builtin_bswap32(1u);
+    *(volatile uint32_t*)0x07020410UL=__builtin_bswap32(0x14afu);
+    for(;;)__asm__ volatile("wfe");
 }
 static void clock_init(uint64_t t)
 {
@@ -240,14 +261,27 @@ static void clock_init(uint64_t t)
     interval/=15625;
     h6_next_tick=t;
 }
-/* one scanline of chipset + CIA */
-static void line46(uint64_t t)
+/* R73: 8 colour clocks (2.3 us) of chipset at a time, as AGA-STORM does on the Pi 3; a whole line in one go put
+ * every register the 68k changed within a line in the wrong place. Returns 1 at the end of a line. */
+#define H6_CHUNK 8u
+static volatile uint64_t h6_beam_tick; static uint64_t chunk_at;
+static int line46(uint64_t t)
 {
-    h6_next_tick+=interval;
+    static uint32_t cck,frac;
+    frac+=(uint32_t)interval*H6_CHUNK; h6_next_tick+=frac/227u; frac%=227u;
     if(t>h6_next_tick+interval*313u)h6_next_tick=t; /* never owe more than one frame */
     frf_stormaga_pi5_bus_t *b=&h6_aga_bus;
-    const uint32_t prev=b->chipset.frames;
-    frf_stormaga_pi5_run_line(b);
+    const uint32_t prev=b->chipset.frames; static uint32_t prev_frames;
+    chunk_at=t;
+    aga_run_cycles(b->chipset.core,(int)H6_CHUNK);
+    b->chipset.elapsed_cck+=H6_CHUNK;
+    __asm__ volatile("dmb ish":::"memory");
+    h6_beam_tick=now46();
+    blit_service(h6_beam_tick,interval);
+    prev_frames+=b->chipset.frames-prev;
+    cck+=H6_CHUNK;
+    if(cck<227u)return 0;                       /* the rest once per line */
+    cck-=227u;
     /* virtual DF0 turns 4x faster than a real drive; idle when the motor is off */
     for(unsigned k=0;k<3u;k++)dsk_line_tick(b->chipset.core);
     /* VHPOSR horizontal position is derived from this timestamp. */
@@ -266,9 +300,10 @@ static void line46(uint64_t t)
         if((cia_irq&2u)||(cb&&!(req&0x2000u)))
             pi5_aga119_custom_write(&b->chipset,0x00dff09cu,2,0xa000u);
     }
-    const int frame=prev!=b->chipset.frames;
+    const int frame=prev_frames!=0u; prev_frames=0;
     usb_input(frame);
     if(frame)frame_end(b);
+    return 1;
 }
 /* single-core fallback: chipset time is stolen from the 68k */
 static void tick46(void)
@@ -277,7 +312,7 @@ static void tick46(void)
     clock_init(t);
     blit_service(t,interval);
     if(h6_dual || t<h6_next_tick)return;
-    line46(t);
+    while(!line46(t)){}                         /* one core for everything: whole lines as before */
     usb_service(); h6_hdd_service();
     video_service();
 }
@@ -297,6 +332,14 @@ static void cpu2_video(void)
     core_ready(2);
     for(;;){ video_service(); __asm__ volatile("wfe"); }
 }
+extern uint32_t jit_default[3];
+extern volatile int h6_paced;
+/* EmuControl BW or SC, or any ICNT but the one Emu68 starts with; the wrapper undoes all of them at the end */
+static int pace_wanted(const struct M68KState *c)
+{
+    return (c->JIT_CONTROL2&(JC2F_BLITWAIT|JC2F_CHIP_SLOWDOWN)) ||
+        ((c->JIT_CONTROL^jit_default[0])>>JCCB_INSN_DEPTH&JCCB_INSN_DEPTH_MASK);
+}
 static void cpu3_chipset(void)
 {
     core_ready(3);
@@ -307,15 +350,19 @@ static void cpu3_chipset(void)
         if(t<h6_next_tick){
             if(aga_blit_pending(h6_aga_bus.chipset.core)){ lock46(); blit_service(now46(),interval); unlock46(); }
             else __asm__ volatile("yield");
-        }else{
-            lock46(); line46(t); unlock46();
+        }else if(t-chunk_at<interval*H6_CHUNK/454u)__asm__ volatile("yield");   /* late: at most twice real time */
+        else{
+            lock46(); const int line=line46(t); unlock46();
+            if(line){
+            { extern volatile uint32_t h6_slow_ticks; struct M68KState *k=__m68k_state; if(k && ((h6_slow_ticks && !h6_paced) || pace_wanted(k)!=h6_paced))k->INTF.SLOW=1; }
             __asm__ volatile("dsb ish; sev");
             if(do_usb){ usb_service(); h6_hdd_service(); }
             if(do_video)video_service();
+            }
         }
         /* translated 68k loops leave only when INT64 is non-zero */
         struct M68KState *c=__m68k_state;
-        if(c){ const uint8_t l=(uint8_t)frf_stormaga_pi5_ipl(&h6_aga_bus); if(c->INTF.IPL!=l)c->INTF.IPL=l; }
+        if(c){ const uint8_t l=(uint8_t)frf_stormaga_pi5_ipl(&h6_aga_bus); if(c->INTF.IPL!=l){ lock46(); c->INTF.IPL=(uint8_t)frf_stormaga_pi5_ipl(&h6_aga_bus); unlock46(); __asm__ volatile("dsb ish; sev"); } }   /* wakes STOP */
     }
 }
 extern int h6_core_launch(unsigned,void (*)(void),volatile uint32_t *);
@@ -330,6 +377,25 @@ void h6_start_cores(void)
     h6_dual=1; h6_next_tick=now46(); __asm__ volatile("dsb sy"); core_go=1; __asm__ volatile("dsb sy");
 }
 static unsigned ovl=1;
+/* Chip RAM as the 68k sees it: mapped (fast) normally, trapped and paced while the wrapper's settings are
+ * active. The chipset, disk and sound cores have their own view and are not affected. */
+volatile int h6_paced;
+extern void mmu_unmap(uintptr_t,uintptr_t);
+static void chip_view(void)
+{
+    enum { FL=MMU_ACCESS|MMU_ISHARE|MMU_ALLOW_EL0|MMU_ATTR_CACHED };
+    if(h6_paced && !ovl){ mmu_unmap(0,H6_CHIP_BYTES); return; }
+    mmu_map(mmu_virt2phys((uintptr_t)h6_chip()),0,H6_CHIP_BYTES,FL,0);
+    if(ovl)mmu_map(mmu_virt2phys(0xf80000UL),0,0x80000,FL|MMU_READ_ONLY,0);
+}
+/* where the code fetch finds chip RAM (or the ROM overlay) now, whether or not the 68k's view is mapped */
+const uint8_t *h6_code_ptr(uint32_t a){ return h6_paced && !ovl?(const uint8_t*)h6_chip()+a:(const uint8_t*)(uintptr_t)a; }
+/* Runs on CPU0 between 68k blocks */
+void h6_pace_inner(void)
+{
+    const int w=pace_wanted(__m68k_state);
+    if(w!=h6_paced){ lock46(); h6_paced=w; chip_view(); unlock46(); }
+}
 static unsigned h6_resets;
 /* R48: 68k RESET instruction = /RST to the board: CIAs reset (OVL=1 -> ROM at $0),
  * Paula interrupts and Agnus DMA disabled. Chip RAM contents are preserved. */
@@ -340,13 +406,12 @@ static void guest_reset_locked(void)
     extern void h6_record_io(uint32_t,uint32_t,uint32_t);
     frf_stormaga_cia_reset(&storm_cia);
     if(!ovl){
-        mmu_map(mmu_virt2phys(0xf80000UL),0,0x80000,MMU_ACCESS|MMU_ISHARE|MMU_ALLOW_EL0|MMU_ATTR_CACHED|MMU_READ_ONLY,0);
-        ovl=1;
+        ovl=1; chip_view();
     }
     pi5_aga119_custom_write(&h6_aga_bus.chipset,0x00dff09au,2,0x7fffu);
     pi5_aga119_custom_write(&h6_aga_bus.chipset,0x00dff09cu,2,0x7fffu);
     pi5_aga119_custom_write(&h6_aga_bus.chipset,0x00dff096u,2,0x7fffu);
-    h6_resets++; z3_reset();
+    h6_resets++; z3_reset(); h6_rtg_reset();
     h6_record_io(0xee0000u,0,h6_resets);
 }
 __asm__(".text\n.align 4\n.global h6_reset_asm\nh6_reset_asm:\n"
@@ -389,9 +454,7 @@ static int io_locked(unsigned a,int n,uint64_t *v,int wr)
         if(wr && frf_stormaga_cia_write(&storm_cia,a,n,(uint32_t)*v)){
             unsigned next=storm_cia.ports.rom_overlay;
             if(next!=ovl){
-                uintptr_t base=next?0xf80000UL:(uintptr_t)h6_chip();
-                mmu_map(mmu_virt2phys(base),0,0x80000,MMU_ACCESS|MMU_ISHARE|MMU_ALLOW_EL0|MMU_ATTR_CACHED|(next?MMU_READ_ONLY:0),0);
-                ovl=next;
+                ovl=next; chip_view();
                 progress46(24);
             }
             if(a==0xbfd100 && n==1)pi5_aga119_ciab_prb(&h6_aga_bus.chipset,*v);
@@ -405,6 +468,15 @@ static int io_locked(unsigned a,int n,uint64_t *v,int wr)
     uint32_t x=0;
     if(wr && a<=0xdff05e && a+(unsigned)n>0xdff058)blit_t0=0; /* new blit restarts the delay */
     int ok=wr?frf_stormaga_pi5_write(&h6_aga_bus,a,n,*v):frf_stormaga_pi5_read(&h6_aga_bus,a,n,&x);
+    /* R76: a CIA holds its /IRQ until its ICR is read, so Paula latches PORTS/EXTER again the moment a program
+     * clears them first. The once-a-line check in the chipset loop came up to 64 us late: a fast CPU had read the
+     * ICR by then and the second interrupt was lost. Jesus on E's (LSD) counts on it, its music and every effect
+     * ran at half speed. */
+    if(wr && a<=0xdff09du && a+(unsigned)n>0xdff09cu){
+        for(unsigned c=0;c<2u;c++)
+            if(__atomic_load_n(&storm_cia.timer[c].icr_pending,__ATOMIC_ACQUIRE)&storm_cia.timer[c].icr_mask&0x1fu)
+                pi5_aga119_custom_write(&h6_aga_bus.chipset,0x00dff09cu,2,c?0xa000u:0x8008u);
+    }
     if(!wr)*v=ok?x:(n==1?255u:n==2?65535u:0xffffffffu);
     return 1;
 }
@@ -412,13 +484,29 @@ static int io_locked(unsigned a,int n,uint64_t *v,int wr)
 int h6_io_inner(unsigned a,int n,uint64_t *v,int wr)
 {
     /* Pure status reads need no turn: VPOSR VHPOSR INTENAR INTREQR. */
+    if(a>=H6_MBOX && a<H6_MBOX+0x100u && h6_mbox_mmio(a,n,v,wr))return 1;
     if(a>=0xef0000 && a<0xf00000 && h6_hdd_mmio(a,n,v,wr))return 1;   /* disk: no chipset lock */
-    if(h6_dual && !wr && n==2 && (a==0xdff004u||a==0xdff006u||a==0xdff01cu||a==0xdff01eu)){
+    /* R73: the beam at any size, never more than one step ahead of what the chipset has done */
+    if(h6_dual && !wr && a>=0xdff000u && a<0xe00000u && aga_is_beam_reg(a) && (n==1||n==2||(n==4&&(a&0x1feu)==4u))){
+        aga_t *const core=h6_aga_bus.chipset.core;
+        const uint64_t bt=h6_beam_tick; const uint32_t bw=aga_beam_word(core); const uint64_t t=now46();
+        uint64_t add=t>bt?(t-bt)*227u/interval:0u; if(add>H6_CHUNK)add=H6_CHUNK;
+        *v=aga_beam_value(core,bw,a,n,(uint32_t)add,1); return 1;
+    }
+    if(h6_dual && !wr && n==2 && (a==0xdff01cu||a==0xdff01eu)){
         uint32_t x=0; if(frf_stormaga_pi5_read(&h6_aga_bus,a,2,&x)){ *v=x; return 1; }
     }
-    lock46(); const int r=io_locked(a,n,v,wr); unlock46();
+    /* EmuControl BW: hold a write to the blitter registers until the running blit is over. Outside the
+     * lock, because the chipset core needs it to finish the blit; never longer than one frame. */
+    if(h6_dual && wr && a<0xdff076u && a+(unsigned)n>0xdff040u && __m68k_state && (__m68k_state->JIT_CONTROL2&JC2F_BLITWAIT)){
+        const uint64_t e=now46()+interval*313u;
+        uint32_t x=0;                      /* BBUSY, DMAEN and BLTEN together, as Emu68 tests on the PiStorm */
+        while(frf_stormaga_pi5_read(&h6_aga_bus,0xdff002u,2,&x) && (x&0x4240u)==0x4240u && now46()<e)__asm__ volatile("yield");
+    }
+    lock46(); const int r=io_locked(a,n,v,wr);
     /* INTENA/INTREQ/CIA writes take effect before the next 68k instruction block */
     if(h6_dual && wr){ struct M68KState *c=__m68k_state; const uint8_t l=(uint8_t)frf_stormaga_pi5_ipl(&h6_aga_bus); if(c && c->INTF.IPL!=l)c->INTF.IPL=l; }
+    unlock46();
     return r;
 }
 
@@ -430,3 +518,4 @@ int h6_ipl_inner(void){
 __asm__(".text\n.align 4\n.global h6_io\nh6_io:\nstp x12,x30,[sp,#-16]!\nstp x18,x17,[sp,#-16]!\nstp x13,x14,[sp,#-16]!\nstp x15,x16,[sp,#-16]!\nstp q0,q1,[sp,#-32]!\nstp q2,q3,[sp,#-32]!\nstp q4,q5,[sp,#-32]!\nstp q6,q7,[sp,#-32]!\nstp q8,q9,[sp,#-32]!\nstp q10,q11,[sp,#-32]!\nstp q12,q13,[sp,#-32]!\nstp q14,q15,[sp,#-32]!\nstp q16,q17,[sp,#-32]!\nstp q18,q19,[sp,#-32]!\nstp q20,q21,[sp,#-32]!\nstp q22,q23,[sp,#-32]!\nstp q24,q25,[sp,#-32]!\nstp q26,q27,[sp,#-32]!\nstp q28,q29,[sp,#-32]!\nstp q30,q31,[sp,#-32]!\nbl h6_io_inner\nldp q30,q31,[sp],#32\nldp q28,q29,[sp],#32\nldp q26,q27,[sp],#32\nldp q24,q25,[sp],#32\nldp q22,q23,[sp],#32\nldp q20,q21,[sp],#32\nldp q18,q19,[sp],#32\nldp q16,q17,[sp],#32\nldp q14,q15,[sp],#32\nldp q12,q13,[sp],#32\nldp q10,q11,[sp],#32\nldp q8,q9,[sp],#32\nldp q6,q7,[sp],#32\nldp q4,q5,[sp],#32\nldp q2,q3,[sp],#32\nldp q0,q1,[sp],#32\nldp x15,x16,[sp],#16\nldp x13,x14,[sp],#16\nldp x18,x17,[sp],#16\nldp x12,x30,[sp],#16\nret\n");
 
 __asm__(".text\n.align 4\n.global h6_ipl\nh6_ipl:\nstp x12,x30,[sp,#-16]!\nstp x18,x17,[sp,#-16]!\nstp x13,x14,[sp,#-16]!\nstp x15,x16,[sp,#-16]!\nstp q0,q1,[sp,#-32]!\nstp q2,q3,[sp,#-32]!\nstp q4,q5,[sp,#-32]!\nstp q6,q7,[sp,#-32]!\nstp q8,q9,[sp,#-32]!\nstp q10,q11,[sp,#-32]!\nstp q12,q13,[sp,#-32]!\nstp q14,q15,[sp,#-32]!\nstp q16,q17,[sp,#-32]!\nstp q18,q19,[sp,#-32]!\nstp q20,q21,[sp,#-32]!\nstp q22,q23,[sp,#-32]!\nstp q24,q25,[sp,#-32]!\nstp q26,q27,[sp,#-32]!\nstp q28,q29,[sp,#-32]!\nstp q30,q31,[sp,#-32]!\nbl h6_ipl_inner\nldp q30,q31,[sp],#32\nldp q28,q29,[sp],#32\nldp q26,q27,[sp],#32\nldp q24,q25,[sp],#32\nldp q22,q23,[sp],#32\nldp q20,q21,[sp],#32\nldp q18,q19,[sp],#32\nldp q16,q17,[sp],#32\nldp q14,q15,[sp],#32\nldp q12,q13,[sp],#32\nldp q10,q11,[sp],#32\nldp q8,q9,[sp],#32\nldp q6,q7,[sp],#32\nldp q4,q5,[sp],#32\nldp q2,q3,[sp],#32\nldp q0,q1,[sp],#32\nldp x15,x16,[sp],#16\nldp x13,x14,[sp],#16\nldp x18,x17,[sp],#16\nldp x12,x30,[sp],#16\nret\n");
+__asm__(".text\n.align 4\n.global h6_pace_switch\nh6_pace_switch:\nstp x12,x30,[sp,#-16]!\nstp x18,x17,[sp,#-16]!\nstp x13,x14,[sp,#-16]!\nstp x15,x16,[sp,#-16]!\nstp q0,q1,[sp,#-32]!\nstp q2,q3,[sp,#-32]!\nstp q4,q5,[sp,#-32]!\nstp q6,q7,[sp,#-32]!\nstp q8,q9,[sp,#-32]!\nstp q10,q11,[sp,#-32]!\nstp q12,q13,[sp,#-32]!\nstp q14,q15,[sp,#-32]!\nstp q16,q17,[sp,#-32]!\nstp q18,q19,[sp,#-32]!\nstp q20,q21,[sp,#-32]!\nstp q22,q23,[sp,#-32]!\nstp q24,q25,[sp,#-32]!\nstp q26,q27,[sp,#-32]!\nstp q28,q29,[sp,#-32]!\nstp q30,q31,[sp,#-32]!\nbl h6_pace_inner\nldp q30,q31,[sp],#32\nldp q28,q29,[sp],#32\nldp q26,q27,[sp],#32\nldp q24,q25,[sp],#32\nldp q22,q23,[sp],#32\nldp q20,q21,[sp],#32\nldp q18,q19,[sp],#32\nldp q16,q17,[sp],#32\nldp q14,q15,[sp],#32\nldp q12,q13,[sp],#32\nldp q10,q11,[sp],#32\nldp q8,q9,[sp],#32\nldp q6,q7,[sp],#32\nldp q4,q5,[sp],#32\nldp q2,q3,[sp],#32\nldp q0,q1,[sp],#32\nldp x15,x16,[sp],#16\nldp x13,x14,[sp],#16\nldp x18,x17,[sp],#16\nldp x12,x30,[sp],#16\nret\n");

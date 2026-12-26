@@ -538,7 +538,20 @@ void pf_write(aga_t *a, uint32_t reg, uint16_t v, int hpos)
         break;
     case DDFSTOP:
         pf_sync(a, hpos);
-        p->ddfstop = v & 0xFE; calcdiw(p, aga_short_line(a));
+        {
+            /* DDFSTOP is compared with the beam while the line is being fetched, so a write in the middle of a
+               line counts if the old stop has not matched yet. Lionheart (Thalion) moves the picture 16 pixels
+               this way: when its water ripple wraps past scroll 15 the copper sets DDFSTOP to $C8 at colour
+               clock 198 of one line and back to $D0 at 210. Ignored, everything under the water jumped
+               16 pixels sideways for as long as the ripple stayed wrapped. */
+            int old = p->plfstop;
+            p->ddfstop = v & 0xFE; calcdiw(p, aga_short_line(a));
+            if (p->fetch_active && hpos <= old) {
+                int stop = p->plfstop < hpos ? HARD_DDF_STOP : p->plfstop;   /* already gone past: runs to the end */
+                int len = (stop - p->plfstrt + p->fetchunit - 1) & ~(p->fetchunit - 1);
+                p->fetch_total = len + p->fetchunit;
+            }
+        }
         break;
     case FMODE:
         pf_sync(a, hpos);
@@ -674,50 +687,20 @@ static void build_bits(playfield_t *p)
 #endif
 }
 
-static void add_modulos(aga_t *a)
+/* Each plane takes its modulo with its own last fetch of the line, not all of them together at the end of the
+   block (WinUAE does the same). Lionheart (Thalion) counts on it: it writes BPL2PT at colour clock 217 and BPL3PT
+   at 219, right after the last fetches of planes 2 (215) and 3 (217) and before that of plane 1 (219). Adding the
+   modulos after plane 1 put them on top of the new pointers: a garbled or jumping water line, and mountains
+   in false colours whenever the CPU was fast enough to write that early. mod_planes: planes that have theirs. */
+static inline void add_modulo(aga_t *a, int i)
 {
     playfield_t *p = &a->pf;
-#ifdef PFDBG
-    if (getenv("MODDBG") && a->vpos >= 0x40 && a->vpos <= 0x46)
-        fprintf(stderr, "v$%03x add_modulos at h=%d: mod1=%d mod2=%d bpl1=$%06x bpl2=$%06x\n",
-                a->vpos, p->fetch_last_hpos, p->bpl1mod, p->bpl2mod, p->bplpt[0], p->bplpt[1]);
-#endif
-    if (p->fmode & 0x4000) {
-        /* BSCAN2, AGA bitplane scan-doubling: svaka ravnina uzima ISTI
-           modulo na retku, BPL1MOD i BPL2MOD izmjenjuju se redak po redak prema
-           parnosti DIWSTRT početnog retka (WinUAE getbplmod). Uz BPL1MOD
-           postavljen na minus jedan redak, svaki redak dohvaća se dvaput - 1x2 chunky
-           ekran iz pola memorije i pola konverzije. Synergy
-           (Sector 7) vrti tako cijeli svoj intro; uzimanje neparne/parne
-           podjele ravnina umjesto toga pokazivalo je svaki izvorni redak jednom, pa je slika
-           izašla pola visine s vrijednošću sljedećeg međuspremnika memorije pod
-           sobom. */
-        int mod = (((p->diwstrt >> 8) ^ (a->vpos ^ 1)) & 1) ? p->bpl1mod : p->bpl2mod;
-        for (int i = 0; i < AGA_MAX_PLANES; i++)
-            if (p->mod_planes & (1u << i)) p->bplpt[i] += mod;
-        return;
-    }
-    /* samo ravnine dohvaćene u posljednjem bloku retka: WinUAE dodaje
-       modul ravnine s njezinim vlastitim dohvaćanjem ondje, pa ravnina koju je BPLCON0
-       usred retka isključio prije njezinog slota ne uzima ništa, a ona uključena nakon svog
-       slota također ne uzima ništa */
-    for (int i = 0; i < AGA_MAX_PLANES; i++)
-        if (p->mod_planes & (1u << i)) p->bplpt[i] += (i & 1) ? p->bpl2mod : p->bpl1mod;
-}
-
-/* Dodaj ih jednom po retku, kad je posljednje bitplane dohvaćanje retka gotovo i
-   s vrijednostima na snazi u tom trenutku - ne nakon završnih ciklusa
-   posljednjeg fetch bloka. Dijaloški okvir Reshoot Proxima 3 pušta copper
-   odmah nakon posljednjeg dohvaćanja (završava na colour clocku 195, copper
-   upisuje na 200): novi pokazivači za ravnine 1, 3, 5 i 7, i novi modulosi.
-   Dodavanje modulosa poslije primijenilo je nove na svježe upisane
-   pokazivače, pa je svaki redak ispod čitao s pogrešne adrese - šumni
-   portret, udvostručeni tekst i kolona šuma niz zaslon. */
-static void add_modulos_once(aga_t *a)
-{
-    if (a->pf.mod_added) return;
-    a->pf.mod_added = 1;
-    add_modulos(a);
+    if (p->mod_planes & (1u << i)) return;
+    p->mod_planes |= 1u << i;
+    if (p->fmode & 0x4000)      /* BSCAN2: every plane the same one, BPL1MOD and BPL2MOD line by line */
+        p->bplpt[i] += (((p->diwstrt >> 8) ^ (a->vpos ^ 1)) & 1) ? p->bpl1mod : p->bpl2mod;
+    else
+        p->bplpt[i] += (i & 1) ? p->bpl2mod : p->bpl1mod;
 }
 
 /* Jedan ciklus dohvaćanja retka: ravnina kojoj njegov slot pripada, ako BPLCON0
@@ -736,11 +719,10 @@ static void fetch_step(aga_t *a, int h, int in_line)
         if (plane <= fetch_planes(p)) {
             fetch_plane(a, plane - 1, block, h);
             if (in_line && h >= 0 && h < 256) p->slot_used[h >> 6] |= 1ull << (h & 63);
-            if (last) p->mod_planes |= 1u << (plane - 1);
+            if (last) add_modulo(a, plane - 1);
         }
         if (cyc == p->maxplanes - 1) {
             complete_block(p, block);
-            if (last) add_modulos_once(a);
         }
     }
     p->fetch_cycle++;
@@ -758,7 +740,6 @@ static void end_fetch(aga_t *a, int h)
     p->fetch_active = 0;
     p->fetch_done = 1;
     p->line_blocks = (p->fetch_cycle + p->fetchstart - 1) >> p->fetchstart_shift;
-    add_modulos_once(a);
 }
 
 void pf_sync(aga_t *a, int hpos)

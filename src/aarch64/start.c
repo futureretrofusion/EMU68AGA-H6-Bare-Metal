@@ -1128,7 +1128,7 @@ void boot(void *dtree)
         if(!jit_tlsf){r45_stage(0xd4);for(;;) __asm__ volatile("wfe");}
     }
     r45_stage(19);
-    { extern void h6_usb_prepare(void),h6_screen_init(void),h6_fast_init(void); h6_fast_init(); { extern void h6_hdd_init(void); h6_hdd_init(); } h6_screen_init(); h6_usb_prepare(); }
+    { extern void h6_usb_prepare(void),h6_screen_init(void),h6_fast_init(void); h6_fast_init(); { extern void h6_rtg_init(void); h6_rtg_init(); } { extern void h6_hdd_init(void); h6_hdd_init(); } h6_screen_init(); h6_usb_prepare(); }
     __asm__ volatile("msr VBAR_EL1, %0; isb"::"r"((uintptr_t)&__vectors_start):"memory");
     { extern void h6_start_cores(void); h6_start_cores(); }
     r45_stage(20);

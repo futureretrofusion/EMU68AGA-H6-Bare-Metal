@@ -136,6 +136,25 @@ static uint32_t (*line_array[16])(struct TranslatorContext *ctx) = {
 
 extern struct M68KState *__m68k_state;
 
+#ifndef PISTORM_ANY_MODEL
+/* Chip RAM is cached DRAM here, so the reads Emu68 inserts to slow old code down cost nothing.
+ * Wait for as long as the reads would have taken on an A1200: 0.5 us each, 12 ticks of the 24 MHz
+ * counter. No flags are touched; bit 31 is tested because tbnz() cannot encode bits above it. */
+void EMIT_ChipWait(struct TranslatorContext *ctx, uint32_t reads)
+{
+    uint8_t t0 = RA_AllocARMRegister(ctx);
+    uint8_t t1 = RA_AllocARMRegister(ctx);
+    EMIT(ctx,
+        mrs(t0, sys_CNTPCT_EL0),
+        mrs(t1, sys_CNTPCT_EL0),
+        sub64_reg(t1, t1, t0, LSL, 0),
+        sub64_immed(t1, t1, 12 * reads),
+        tbnz(t1, 31, 0x3ffd)            /* back three instructions */
+    );
+    RA_FreeARMRegister(ctx, t1);
+    RA_FreeARMRegister(ctx, t0);
+}
+#endif
 static inline uint32_t EmitINSN(struct TranslatorContext *ctx)
 {
     uint16_t opcode = cache_read_16(ICACHE, (uint32_t)(uintptr_t)ctx->tc_M68kCodePtr);
@@ -160,9 +179,13 @@ static inline uint32_t EmitINSN(struct TranslatorContext *ctx)
         const uint32_t repeat_every = 1 + ((__m68k_state->JIT_CONTROL2 >> JC2B_CHIP_SLOWDOWN_RATIO) & JC2_CHIP_SLOWDOWN_RATIO_MASK);
         if (counter++ % repeat_every == 0)
         {
+#ifdef PISTORM_ANY_MODEL
             int8_t off = 0;
             EMIT_GetOffsetPC(ctx, &off);
             EMIT(ctx, ldurh_offset(REG_PC, 0, off));
+#else
+            EMIT_ChipWait(ctx, 1);
+#endif
         }
     }
 
@@ -513,7 +536,7 @@ static inline uintptr_t M68K_Translate(uint16_t *M68kCodePtr, uint32_t *arm_star
         if (in_code > ctx.tc_M68kCodePtr)
         {
             if (last_rev_jump == ctx.tc_M68kCodePtr) {
-                if (--max_rev_jumps == 0) {
+                if (--max_rev_jumps <= 0) {     /* AGA-STORM 1.125: loop count 1 must not underflow */
                     break;
                 }
             }
@@ -895,7 +918,10 @@ struct M68KTranslationUnit *M68K_VerifyUnitCRC32(struct M68KTranslationUnit *uni
 struct M68KTranslationUnit *M68K_GetTranslationUnit(uint16_t *m68kcodeptr)
 {
     const uint8_t icnt = ((__m68k_state->JIT_CONTROL >> JCCB_INSN_DEPTH) & JCCB_INSN_DEPTH_MASK) - 1;
-    const uint32_t initial_alloc = sizeof(struct M68KTranslationUnit) + ((uint32_t)icnt + 1) * 256;
+    /* 64 ARM instructions for each 68k one is only true on average: a single RTE needs more, and with
+     * ICNT=1 or 2 (WHDLoad-Wrapper) that stopped the CPU for good. The spare part is trimmed off below. */
+    const uint32_t jit_spare = 4096;
+    const uint32_t initial_alloc = sizeof(struct M68KTranslationUnit) + ((uint32_t)icnt + 1) * 256 + jit_spare;
     struct M68KTranslationUnit *unit = NULL;
     uintptr_t hash = (uintptr_t)m68kcodeptr;
     uint16_t *orig_m68kcodeptr = m68kcodeptr;
@@ -954,7 +980,7 @@ struct M68KTranslationUnit *M68K_GetTranslationUnit(uint16_t *m68kcodeptr)
         }
     } while(unit == NULL);
 
-    uintptr_t line_length = M68K_Translate(m68kcodeptr, &unit->mt_ARMCode[0], &unit->mt_ARMCode[((uint32_t)icnt + 1) * 64]);
+    uintptr_t line_length = M68K_Translate(m68kcodeptr, &unit->mt_ARMCode[0], &unit->mt_ARMCode[((uint32_t)icnt + 1) * 64 + jit_spare / 4]);
     uintptr_t arm_insn_count = line_length/4 - 1;
 
     uintptr_t unit_length = (line_length + 63 + sizeof(struct M68KTranslationUnit)) & ~63;

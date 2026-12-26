@@ -1747,16 +1747,21 @@ static uint32_t EMIT_STOP(struct TranslatorContext *ctx, uint16_t opcode)
 
     EMIT(ctx, mrs(timereg, sys_CNTPCT_EL0));
 
-#ifndef PISTORM_ANY_MODEL
-    /* Non pistorm machines wait for interrupt only */
-    EMIT(ctx, svc(0x146));
-#else
+    /* H6: the chipset core sets INTF and signals an event, just as the PiStorm housekeeper does. Waiting
+     * for anything else let the code after STOP run before the interrupt was taken. */
+    extern const volatile int h6_dual;
+    if (!h6_dual)
+    {
+        EMIT(ctx, svc(0x146));
+    }
+    else
+    {
     uint32_t *start, *end;
 
     // Don't wait for event if IRQ is already pending
     EMIT(ctx, 
-        ldr64_offset(ctxReg, tmpreg, __builtin_offsetof(struct M68KState, INT64)),
-        cbnz_64(tmpreg, 4)
+        ldr_offset(ctxReg, tmpreg, __builtin_offsetof(struct M68KState, INT64)),
+        cbnz(tmpreg, 4)
     );
 
     start = ctx->tc_CodePtr;
@@ -1764,11 +1769,11 @@ static uint32_t EMIT_STOP(struct TranslatorContext *ctx, uint16_t opcode)
     /* PiStorm waits for event and checks INT - aggregate of ~IPL0 and ARM */
     EMIT(ctx, 
         wfe(),
-        ldr64_offset(ctxReg, tmpreg, __builtin_offsetof(struct M68KState, INT64))
+        ldr_offset(ctxReg, tmpreg, __builtin_offsetof(struct M68KState, INT64))
     );
     end = ctx->tc_CodePtr;
-    EMIT(ctx, cbz_64(tmpreg, start - end));
-#endif
+    EMIT(ctx, cbz(tmpreg, start - end));
+    }
 
     EMIT(ctx, 
         mrs(tmpreg, sys_CNTPCT_EL0),

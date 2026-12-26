@@ -302,7 +302,7 @@ if (${TARGET} IN_LIST SUPPORTED_TARGETS)
         elseif(H6_BOOT_STAGE STREQUAL "media")
             set_source_files_properties(src/aarch64/start.c PROPERTIES COMPILE_DEFINITIONS H6_SYSINFO=1)
             set_source_files_properties(src/h6/start_h6.c PROPERTIES COMPILE_DEFINITIONS EMU68_H6_VIDEO_MMIO=1)
-            list(APPEND TARGET_FILES src/h6/stormaga_cia.c src/h6/pi5_cia_v60.c src/h6/pi5_cia_timers_v98.c src/h6/pi5_cia_irq_v106.c src/h6/h6_hdmi_emu68.c src/h6/stormaga_h6_video_contract.c src/h6/h6_ohci_hid.c src/h6/h6_screen.c src/h6/h6_core1.c src/h6/h6_hdd.c src/h6/h6_mmc.c src/h6/h6_audio.c src/h6/h6_pad.c src/h6/pad/frf_r19_hid_descriptor.c src/raspi/topaz.c)
+            list(APPEND TARGET_FILES src/h6/stormaga_cia.c src/h6/pi5_cia_v60.c src/h6/pi5_cia_timers_v98.c src/h6/pi5_cia_irq_v106.c src/h6/h6_hdmi_emu68.c src/h6/stormaga_h6_video_contract.c src/h6/h6_ohci_hid.c src/h6/h6_xhci.c src/h6/h6_screen.c src/h6/h6_core1.c src/h6/h6_hdd.c src/h6/h6_rtg.c src/h6/h6_dt.c src/h6/h6_mmc.c src/h6/h6_audio.c src/h6/h6_pad.c src/h6/pad/frf_r19_hid_descriptor.c src/h6/pad/frf_r20_hardware_profile.c src/raspi/topaz.c)
             list(APPEND TARGET_FILES
                 src/h6/stormaga_h6_probe.c
                 src/h6/stormaga_h6_libc.c

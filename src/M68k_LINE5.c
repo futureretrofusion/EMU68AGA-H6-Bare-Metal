@@ -703,6 +703,9 @@ uint32_t EMIT_TRAPcc(struct TranslatorContext *ctx, uint16_t opcode)
     return 1;
 }
 
+#ifndef PISTORM_ANY_MODEL
+void EMIT_ChipWait(struct TranslatorContext *ctx, uint32_t reads);
+#endif
 uint32_t EMIT_DBcc(struct TranslatorContext *ctx, uint16_t opcode)
 {
     extern struct M68KState *__m68k_state;
@@ -735,6 +738,9 @@ uint32_t EMIT_DBcc(struct TranslatorContext *ctx, uint16_t opcode)
         {
             if (m68k_condition == M_CC_F && branch_offset == 0 && (uintptr_t)ctx->tc_M68kCodePtr < 0x200000)
             {
+#ifndef PISTORM_ANY_MODEL
+                EMIT_ChipWait(ctx, 3);
+#else
                 uint8_t c_true = RA_AllocARMRegister(ctx);
                 uint8_t c_false = RA_AllocARMRegister(ctx);
                 EMIT(ctx, 
@@ -745,6 +751,7 @@ uint32_t EMIT_DBcc(struct TranslatorContext *ctx, uint16_t opcode)
                 );
                 RA_FreeARMRegister(ctx, c_true);
                 RA_FreeARMRegister(ctx, c_false);
+#endif
             }
         }
 

@@ -10,4 +10,5 @@ int h6_usb_key_peek(void);
 void h6_usb_key_drop(void);
 void h6_usb_status(char *out,unsigned n);
 extern unsigned h6_usb_reports;
+void h6_usb_diag(unsigned line,char *out);   /* out: 32 bytes */
 #endif

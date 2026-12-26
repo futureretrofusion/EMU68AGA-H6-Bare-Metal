@@ -13,8 +13,10 @@
 #include "rom/h6sd_rom.h"
 #define ROM_GA 0x00f00000u
 #define ROM_SZ 0x80000u
+#include "h6_rtg.h"
+#include "h6_dt.h"
 #define KVA(pa) ((void*)(0xffffff9000000000ULL+(pa)))
-#define HELD_PA 0x58000000UL
+#define HELD_PA 0x5B000000UL               /* 0x58000000: RTG board memory, see h6_rtg.c */
 extern int h6_ram_span_contains(uint64_t start,uint64_t end);
 int h6_hdd_state; uint32_t h6_hdd_reads,h6_hdd_errors,h6_hdd_held;
 
@@ -45,10 +47,33 @@ static void no_pi_rtg(uint8_t *d,unsigned len)
         if(k==L)memcpy(d+b+21,"h6-no-RTG-board",15);
     }
 }
+/* S:WHDLoad-Wrapper/Updater/WHDUpdate.conf: the wrapper looks for updates on the internet before
+ * every game. There is no network on the H6, so the setting reads as 1 here. The card is unchanged. */
+static void no_whd_update(uint8_t *d,unsigned len)
+{
+    static const char t[]="DisableOnlineChecks=0"; const unsigned L=sizeof(t)-1;
+    for(unsigned i=0;i+L+1u<=len;i++){
+        if(d[i]!='D'||d[i+7u]!='O'||d[i+20u]!='0'||d[i+21u]!='\n')continue;
+        unsigned k=0; while(k<L && d[i+k]==(uint8_t)t[k])k++;
+        if(k==L)d[i+20u]='1';
+    }
+}
+/* wifipi.device drives the Raspberry Pi's Wi-Fi chip. Here its tasks never answer, and its Expunge then
+ * waits for them forever: WHDLoad flushes memory when it starts, which runs that Expunge (R57 to R63 stall).
+ * Without its resident tag the file does not load as a device, as on a machine without the driver. */
+static void no_pi_wifi(uint8_t *d,unsigned len)
+{
+    static const char t[]="wifipi.device";
+    for(unsigned i=0;i+26u+sizeof(t)<=len;i+=2u){
+        if(d[i]!=0x4au||d[i+1u]!=0xfcu||d[i+26u]!='w')continue;
+        unsigned k=0; while(k<sizeof(t)-1u && d[i+26u+k]==(uint8_t)t[k])k++;
+        if(k==sizeof(t)-1u){ d[i]=0x4eu; d[i+1u]=0x71u; }
+    }
+}
 static int hd_read(uint32_t lba,unsigned n,uint8_t *dst) /* card sector numbers */
 {
     if(card_read(lba,n,dst)){ h6_hdd_errors++; return -1; }
-    h6_hdd_reads+=n; no_pi_rtg(dst,n*512u);
+    h6_hdd_reads+=n; if(!h6_rtg_present)no_pi_rtg(dst,n*512u); no_whd_update(dst,n*512u); no_pi_wifi(dst,n*512u);
     if(h6_hdd_held)for(unsigned i=0;i<n;i++){
         const uint32_t s=lba+i; struct held *h=hfind(s>>3);
         if(!h){ i+=7u-(s&7u); continue; }
@@ -175,7 +200,7 @@ void h6_hdd_init(void)
     held=(struct held*)tlsf_malloc(tlsf,sizeof(*held)*(held_max+1u)); hhead=(uint32_t*)tlsf_malloc(tlsf,4u*HASH);
     if(!rom||!held||!hhead){ h6_hdd_state=-4; return; }
     memset(hhead,0,4u*HASH); held_mem=(uint8_t*)KVA(HELD_PA);
-    memset(rom,0,ROM_SZ); memcpy(rom,h6sd_rom,sizeof(h6sd_rom));
+    memset(rom,0,ROM_SZ); memcpy(rom,h6sd_rom,sizeof(h6sd_rom)); h6_dt_install(rom+0x10000u,ROM_GA+0x10000u);
     unsigned i=0; for(;i<16;i++)if(!block(i,q,0x5244534bu))break;                  /* RDSK */
     if(i==16){ h6_hdd_state=-5; return; }
     uint32_t part=g32(q+28),fs=g32(q+32),cnt=0,stack=4096,prio=10,gv=0xffffffffu,fstype=0;

@@ -716,15 +716,65 @@ int SYSReadValFromAddr(uint64_t *value, uint64_t *value2, int size, uint64_t far
 #else
 
 extern int h6_io(unsigned,int,uint64_t*,int);
+/* While WHDLoad-Wrapper settings are active chip RAM is not mapped for the 68k, as on a PiStorm, and every
+ * access takes a real A1200 bus slot: 1.79 million longwords a second (13.4 ticks of the 24 MHz counter).
+ * Reads wait for their data, one write is posted. A CIA access takes a period of the 709 kHz E clock. */
+extern volatile int h6_paced;
+extern void *h6_guest_ptr(uint32_t,uint32_t);
+static uint64_t h6_bus_free;
+static inline uint64_t bus_now(void){ uint64_t t; __asm__ volatile("isb; mrs %0,cntpct_el0":"=r"(t)); return t; }
+static inline void bus_take(int n,int wr,unsigned ticks)
+{
+    /* R74: the trap itself took about 8 ticks of this slot already; charging it on top made chip RAM half as
+     * fast as a real A1200's */
+    uint64_t t=bus_now();
+    if(t<h6_bus_free){ while(bus_now()<h6_bus_free); t=h6_bus_free; }
+    else t=t-h6_bus_free>8u?t-8u:h6_bus_free;
+    h6_bus_free=t+ticks*(n>4?(unsigned)n/4u:1u);
+    if(!wr)while(bus_now()<h6_bus_free);
+}
+static inline void bus_io(uint64_t a,int n,int wr)
+{
+    if(!h6_paced)return;
+    if(a>=0xdff000 && a<0xe00000)bus_take(n,wr,13);
+    else if(a>=0xbf0000 && a<0xc00000)bus_take(n>4?4:n,wr,34);
+}
+static inline uint8_t *chip_ptr(uint64_t a,int n){ return h6_paced && a<0x200000?(uint8_t*)h6_guest_ptr((uint32_t)a,(uint32_t)n):0; }
 int SYSWriteValToAddr(uint64_t v,uint64_t v2,int n,uint64_t a)
 {
     if(a>0xffffffffULL)return 0;
+    uint8_t *p=chip_ptr(a,n);
+    if(p){
+        bus_take(n,1,13);
+        switch(n){
+            case 1: *p=(uint8_t)v; return 1;
+            case 2: *(uint16_t*)p=(uint16_t)v; return 1;
+            case 4: *(uint32_t*)p=(uint32_t)v; return 1;
+            case 8: *(uint64_t*)p=v; return 1;
+            case 16: *(uint64_t*)p=v; *(uint64_t*)(p+8)=v2; return 1;
+            default: return 0;
+        }
+    }
+    bus_io(a,n,1);
     if(n==16)return h6_io(a,8,&v,1)&&h6_io(a+8,8,&v2,1);
     return h6_io(a,n,&v,1);
 }
 int SYSReadValFromAddr(uint64_t *v,uint64_t *v2,int n,uint64_t a)
 {
     if(a>0xffffffffULL)return 0;
+    uint8_t *p=chip_ptr(a,n);
+    if(p){
+        bus_take(n,0,13);
+        switch(n){
+            case 1: *v=*p; return 1;
+            case 2: *v=*(uint16_t*)p; return 1;
+            case 4: *v=*(uint32_t*)p; return 1;
+            case 8: *v=*(uint64_t*)p; return 1;
+            case 16: *v=*(uint64_t*)p; *v2=*(uint64_t*)(p+8); return 1;
+            default: return 0;
+        }
+    }
+    bus_io(a,n,0);
     if(n==16)return h6_io(a,8,v,0)&&h6_io(a+8,8,v2,0);
     return h6_io(a,n,v,0);
 }
