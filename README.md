@@ -1,6 +1,10 @@
+<p align="center">
+  <img src="assets/EMU68AGA_H6_README_Banner.svg" alt="EMU68AGA Baremetal H6 splash banner" width="100%">
+</p>
+
 # EMU68AGA H6 Bare Metal / StormAGA
 
-Private downstream development snapshot of the Allwinner H6 / Tanix TX6-P port, revision R59 (22 December 2026).
+Public experimental downstream source snapshot of the Allwinner H6 / Tanix TX6-P port, revision R59 (22 December 2026).
 
 This is the independent experimental StormAGA project, using the Emu68 68k JIT and portable AGA chipset code. It is not an official Emu68 release. No changes have been submitted to upstream. Original Emu68 documentation, authorship and license notices are retained in [README-upstream.md](README-upstream.md), LICENSE, AUTHORS and the source tree.
 
